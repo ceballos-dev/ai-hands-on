@@ -2,6 +2,7 @@
 // Servidor MCP (stdio) que expone una especificación OpenAPI 3.x como herramientas de consulta.
 // IMPORTANTE: stdout es el canal del protocolo; todo log va a stderr con console.error.
 
+import { Buffer } from "node:buffer";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -30,6 +31,7 @@ interface OpenApiDoc {
   openapi?: string;
   swagger?: string;
   paths?: Record<string, PathItem>;
+  components?: { schemas?: Record<string, unknown> };
 }
 
 // Métodos HTTP válidos como claves de un Path Item
@@ -37,6 +39,12 @@ const HTTP_METHODS = ["get", "put", "post", "delete", "options", "head", "patch"
 type HttpMethod = (typeof HTTP_METHODS)[number];
 
 const MAX_RESULTS = 50;
+
+// Profundidad máxima de expansión de $ref (saltos encadenados). Configurable con OPENAPI_REF_DEPTH.
+const DEFAULT_REF_DEPTH = 2;
+
+// Tamaño máximo de la respuesta serializada (bytes UTF-8)
+const MAX_RESPONSE_BYTES = 50 * 1024;
 
 // ---------------------------------------------------------------------------
 // Carga de la especificación (JSON o YAML según la extensión)
@@ -70,6 +78,18 @@ async function loadSpec(): Promise<OpenApiDoc> {
   return doc;
 }
 
+// Lee OPENAPI_REF_DEPTH (entero >= 0); si falta o no es válida, usa el valor por defecto
+function readRefDepth(): number {
+  const raw = process.env.OPENAPI_REF_DEPTH;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_REF_DEPTH;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    console.error(`[openapi-mcp] Aviso: OPENAPI_REF_DEPTH="${raw}" no es un entero >= 0; se usa ${DEFAULT_REF_DEPTH}.`);
+    return DEFAULT_REF_DEPTH;
+  }
+  return n;
+}
+
 // ---------------------------------------------------------------------------
 // Utilidades
 // ---------------------------------------------------------------------------
@@ -83,20 +103,42 @@ function asObject<T>(value: unknown): T | undefined {
   return isObject(value) ? (value as T) : undefined;
 }
 
+// Decodifica / codifica un segmento de JSON Pointer (~1 = "/", ~0 = "~")
+function decodePointerSegment(part: string): string {
+  return decodeURIComponent(part).replace(/~1/g, "/").replace(/~0/g, "~");
+}
+
+function encodePointerSegment(part: string): string {
+  return part.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
 // Sigue un JSON Pointer local ("#/components/schemas/Pet") dentro del documento
 function followPointer(doc: unknown, ref: string): unknown {
   return ref
     .slice(2)
     .split("/")
-    .map((part) => decodeURIComponent(part).replace(/~1/g, "/").replace(/~0/g, "~"))
+    .map(decodePointerSegment)
     .reduce<unknown>((node, key) => (isObject(node) || Array.isArray(node) ? (node as JsonObject)[key] : undefined), doc);
+}
+
+// Nombre corto de una referencia: último segmento del puntero ("#/components/schemas/Pet" → "Pet")
+function refName(ref: string): string {
+  return decodePointerSegment(ref.slice(ref.lastIndexOf("/") + 1));
 }
 
 // Resuelve recursivamente los $ref locales para que la respuesta sea autocontenida.
 // Las referencias externas o circulares se dejan tal cual para no entrar en bucle.
-function resolveRefs(node: unknown, doc: unknown, seen: ReadonlySet<string> = new Set()): unknown {
+// Solo se expanden `maxDepth` saltos de $ref encadenados; a partir de ahí la referencia
+// se devuelve como { $ref, schema } para consultarla aparte con get_schema.
+function resolveRefs(
+  node: unknown,
+  doc: unknown,
+  maxDepth: number,
+  seen: ReadonlySet<string> = new Set(),
+  depth = 0,
+): unknown {
   if (Array.isArray(node)) {
-    return node.map((item) => resolveRefs(item, doc, seen));
+    return node.map((item) => resolveRefs(item, doc, maxDepth, seen, depth));
   }
   if (!isObject(node)) {
     return node;
@@ -110,13 +152,20 @@ function resolveRefs(node: unknown, doc: unknown, seen: ReadonlySet<string> = ne
     const target = followPointer(doc, ref);
     if (target === undefined) return { $ref: ref, note: "referencia no encontrada" };
 
+    // Límite de profundidad alcanzado: no se expande
+    if (depth >= maxDepth) return { $ref: ref, schema: refName(ref) };
+
     // Los campos hermanos de $ref (p. ej. description en 3.1) prevalecen sobre el destino
     const { $ref: _ignored, ...siblings } = node;
-    const resolved = resolveRefs(target, doc, new Set([...seen, ref]));
-    return isObject(resolved) ? { ...resolved, ...resolveRefs(siblings, doc, seen) as JsonObject } : resolved;
+    const resolved = resolveRefs(target, doc, maxDepth, new Set([...seen, ref]), depth + 1);
+    return isObject(resolved)
+      ? { ...resolved, ...(resolveRefs(siblings, doc, maxDepth, seen, depth) as JsonObject) }
+      : resolved;
   }
 
-  return Object.fromEntries(Object.entries(node).map(([key, value]) => [key, resolveRefs(value, doc, seen)]));
+  return Object.fromEntries(
+    Object.entries(node).map(([key, value]) => [key, resolveRefs(value, doc, maxDepth, seen, depth)]),
+  );
 }
 
 // Combina parámetros del path y de la operación: los de la operación ganan (misma name + in)
@@ -147,9 +196,88 @@ function collectEndpoints(doc: OpenApiDoc) {
   return endpoints;
 }
 
-// Formatea una respuesta de herramienta como texto JSON
+// ---------------------------------------------------------------------------
+// Límite de tamaño de la respuesta
+// ---------------------------------------------------------------------------
+
+function serialize(data: unknown): string {
+  return JSON.stringify(data, null, 2);
+}
+
+function byteSize(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+// Niveles de anidamiento de objetos/arrays (un escalar = 0)
+function nestingDepth(value: unknown): number {
+  const children = Array.isArray(value) ? value : isObject(value) ? Object.values(value) : undefined;
+  if (!children) return 0;
+  return 1 + children.reduce<number>((max, child) => Math.max(max, nestingDepth(child)), 0);
+}
+
+// Sustituye por un marcador todo objeto/array situado en el nivel `maxLevel` o más abajo.
+// Las referencias sin expandir se conservan (son pequeñas y permiten seguir con get_schema).
+function pruneBelow(value: unknown, maxLevel: number, level = 0): unknown {
+  if (!Array.isArray(value) && !isObject(value)) return value;
+
+  if (level >= maxLevel) {
+    if (isObject(value) && typeof value["$ref"] === "string") {
+      const { $ref, schema, note } = value;
+      return { $ref, ...(schema !== undefined ? { schema } : {}), ...(note !== undefined ? { note } : {}) };
+    }
+    return Array.isArray(value)
+      ? `[recortado: array de ${value.length} elementos]`
+      : `[recortado: objeto con ${Object.keys(value).length} claves]`;
+  }
+
+  if (Array.isArray(value)) return value.map((item) => pruneBelow(item, maxLevel, level + 1));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, pruneBelow(v, maxLevel, level + 1)]));
+}
+
+// Serializa la respuesta; si supera MAX_RESPONSE_BYTES la recorta por niveles de anidamiento
+// (conservando el máximo detalle que quepa) y añade "truncated": true con un aviso.
+// El resultado es siempre JSON válido.
+function limitResponse(data: unknown): string {
+  const full = serialize(data);
+  const fullBytes = byteSize(full);
+  if (fullBytes <= MAX_RESPONSE_BYTES) return full;
+
+  const sizeKb = Math.ceil(fullBytes / 1024);
+  const limitKb = MAX_RESPONSE_BYTES / 1024;
+  const wrap = (payload: unknown, aviso: string) =>
+    isObject(payload) ? { ...payload, truncated: true, aviso } : { truncated: true, aviso, data: payload };
+
+  // Probar de menos a más detalle y quedarse con el último nivel que cabe
+  let best: string | undefined;
+  const maxLevel = nestingDepth(data);
+  for (let level = 1; level < maxLevel; level++) {
+    const aviso =
+      `La respuesta ocupaba ${sizeKb} KB y supera el límite de ${limitKb} KB, así que se ha recortado: ` +
+      `a partir del nivel de anidamiento ${level} el contenido se sustituye por "[recortado: …]". ` +
+      `Las referencias sin expandir se conservan como {"$ref", "schema"}; usa get_schema(name) para ver un esquema concreto.`;
+    const text = serialize(wrap(pruneBelow(data, level), aviso));
+    if (byteSize(text) > MAX_RESPONSE_BYTES) break;
+    best = text;
+  }
+  if (best) return best;
+
+  // Último recurso (p. ej. un único texto enorme): vista previa del JSON compacto como cadena
+  const aviso =
+    `La respuesta ocupaba ${sizeKb} KB y supera el límite de ${limitKb} KB; ni siquiera el primer nivel cabe, ` +
+    `así que "preview" contiene solo el comienzo del JSON (incompleto).`;
+  const compact = JSON.stringify(data);
+  let chars = MAX_RESPONSE_BYTES;
+  let text = "";
+  do {
+    text = serialize({ truncated: true, aviso, preview: compact.slice(0, chars) });
+    chars = Math.floor(chars * 0.8);
+  } while (byteSize(text) > MAX_RESPONSE_BYTES && chars > 0);
+  return text;
+}
+
+// Formatea una respuesta de herramienta como texto JSON (con el límite de tamaño aplicado)
 function jsonResult(data: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+  return { content: [{ type: "text" as const, text: limitResponse(data) }] };
 }
 
 function errorResult(message: string) {
@@ -163,6 +291,7 @@ function errorResult(message: string) {
 async function main(): Promise<void> {
   const doc = await loadSpec();
   const endpoints = collectEndpoints(doc);
+  const refDepth = readRefDepth();
 
   const server = new McpServer({ name: "openapi-explorer", version: "1.0.0" });
 
@@ -196,12 +325,15 @@ async function main(): Promise<void> {
     },
   );
 
-  // Herramienta 2: detalle de un endpoint concreto ($ref resueltos)
+  // Herramienta 2: detalle de un endpoint concreto ($ref resueltos hasta refDepth niveles)
   server.registerTool(
     "get_endpoint",
     {
       title: "Detalle de endpoint",
-      description: "Devuelve parámetros, requestBody y responses de un endpoint dado su método y su ruta exacta.",
+      description:
+        "Devuelve parámetros, requestBody y responses de un endpoint dado su método y su ruta exacta. " +
+        `Los $ref se expanden hasta ${refDepth} niveles; los más profundos quedan como {"$ref", "schema"} ` +
+        "y se consultan con get_schema.",
       inputSchema: {
         method: z.string().describe("Método HTTP, p. ej. GET o post"),
         path: z.string().describe("Ruta tal como aparece en la especificación, p. ej. /pet/{petId}"),
@@ -245,9 +377,50 @@ async function main(): Promise<void> {
         summary: op.summary,
         description: op.description,
         operationId: op.operationId,
-        parameters: resolveRefs(mergeParameters(item.parameters, op.parameters), doc),
-        requestBody: resolveRefs(op.requestBody ?? null, doc),
-        responses: resolveRefs(op.responses ?? {}, doc),
+        parameters: resolveRefs(mergeParameters(item.parameters, op.parameters), doc, refDepth),
+        requestBody: resolveRefs(op.requestBody ?? null, doc, refDepth),
+        responses: resolveRefs(op.responses ?? {}, doc, refDepth),
+      });
+    },
+  );
+
+  // Herramienta 3: un esquema de components/schemas con la misma profundidad de expansión
+  server.registerTool(
+    "get_schema",
+    {
+      title: "Esquema",
+      description:
+        "Devuelve components/schemas/<name>. Los $ref se expanden hasta " +
+        `${refDepth} niveles; los más profundos quedan como {"$ref", "schema"} y se consultan con esta misma herramienta.`,
+      inputSchema: {
+        name: z
+          .string()
+          .describe('Nombre del esquema tal como aparece en components/schemas (el valor de "schema" en una referencia sin expandir)'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ name }) => {
+      const schemas = asObject<Record<string, unknown>>(doc.components?.schemas);
+      if (!schemas) {
+        return errorResult("La especificación no tiene components/schemas.");
+      }
+
+      const key = name.trim();
+      if (!Object.prototype.hasOwnProperty.call(schemas, key)) {
+        const needle = key.toLowerCase();
+        const hint = Object.keys(schemas)
+          .filter((s) => s.toLowerCase().includes(needle))
+          .slice(0, 5);
+        return errorResult(
+          `No existe el esquema "${key}" en components/schemas.` + (hint.length ? ` ¿Quizá: ${hint.join(", ")}?` : ""),
+        );
+      }
+
+      // El propio esquema cuenta como visitado para marcar las autorreferencias como circulares
+      const selfRef = `#/components/schemas/${encodePointerSegment(key)}`;
+      return jsonResult({
+        name: key,
+        schema: resolveRefs(schemas[key], doc, refDepth, new Set([selfRef])),
       });
     },
   );

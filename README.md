@@ -8,7 +8,7 @@ Each week documents **what I built, what failed and how I fixed it**. Every AI o
 
 | Week | Topic | Status |
 |---|---|---|
-| 1 | AI connected to my tools via MCP (Jira + API docs) | 🟡 In progress — [day 1 notes](week1-mcp/day1-notes.md) |
+| 1 | AI connected to my tools via MCP (Jira + API docs) | 🟡 In progress — notes: [day 1](week1-mcp/day1-notes.md) · [day 2](week1-mcp/day2-notes.md) · [day 3](week1-mcp/day3-notes.md) · [day 4](week1-mcp/day4-notes.md) · [MCP server](week1-mcp/openapi-mcp/README.md) |
 | 2 | Reusable AI skills for user stories and client request triage | ⚪ Planned |
 | 3 | AI on a real codebase (HoyNavegas) + SQL metrics | ⚪ Planned |
 | 4 | End-to-end client delivery case with AI | ⚪ Planned |
